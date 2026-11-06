@@ -1,0 +1,13 @@
+name: basic
+
+scenarios:
+  - name: greeting_and_answer
+    turns:
+      # Bot introduces itself on client-ready; wait for it before speaking.
+      - expect:
+          - event: response
+
+      - user: "What is the capital of France?"
+        expect:
+          - event: response
+            text_matches: "(?i)paris"

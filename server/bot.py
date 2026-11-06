@@ -19,6 +19,12 @@ Run locally with the Pipecat dev runner (serves the prebuilt UI at http://localh
 
     uv run bot.py --moq-connect https://cdn.moq.dev/anon
 
+Run evals: start the dev runner plain, then ``pipecat eval run scenarios/basic.yaml``
+connects to ``ws://localhost:7860/ws`` and builds the eval transport from the
+``"eval"`` entry in ``transport_params``::
+
+    uv run bot.py
+
 On Pipecat Cloud the platform's ``/start`` endpoint doesn't know MoQ, so a session is
 started with ``body.moq = {namespace, relayUrl, clientId, botId}`` (see ``client/proxy.py``);
 the bot reads that block and dials the relay itself.
@@ -26,20 +32,20 @@ the bot reads that block and dials the relay itself.
 
 import asyncio
 import os
-from typing import cast
 
 from dotenv import load_dotenv
 from loguru import logger
 from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.evals.transport import EvalTransportParams
 from pipecat.frames.frames import LLMRunFrame
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
     LLMUserAggregatorParams,
 )
-from pipecat.runner.types import MOQRunnerArguments, RunnerArguments
+from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
 
 # from pipecat.services.anthropic.llm import AnthropicLLMService
@@ -117,10 +123,14 @@ def _moq_params() -> MOQParams:
 # Transport-specific parameters, consumed by pipecat.runner.utils.create_transport
 transport_params = {
     "moq": _moq_params,
+    "eval": lambda: EvalTransportParams(
+        audio_in_enabled=True,
+        audio_out_enabled=True,
+    ),
 }
 
 
-async def run_bot(transport: MOQTransport, runner_args: RunnerArguments):
+async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     """Main bot logic."""
     logger.info(f"Starting bot with {type(transport).__name__}")
 
@@ -178,6 +188,7 @@ async def run_bot(transport: MOQTransport, runner_args: RunnerArguments):
             enable_usage_metrics=True,
         ),
         idle_timeout_secs=getattr(runner_args, "pipeline_idle_timeout_secs", None),
+        processor_unusable_policy=ProcessorUnusablePolicy.END,
     )
 
     @worker.rtvi.event_handler("on_client_ready")
@@ -193,38 +204,41 @@ async def run_bot(transport: MOQTransport, runner_args: RunnerArguments):
         )
         await worker.queue_frames([LLMRunFrame()])
 
+    # MoQ emits these with no client argument; the eval transport passes its
+    # websocket. `*_` absorbs both shapes.
     @transport.event_handler("on_client_connected")
-    async def on_client_connected(transport):
+    async def on_client_connected(transport, *_):
         logger.info("Client connected")
 
     @transport.event_handler("on_client_disconnected")
-    async def on_client_disconnected(transport):
+    async def on_client_disconnected(transport, *_):
         logger.info("Client disconnected")
         await worker.cancel()
 
-    # INFO-level breadcrumbs: the transport's own connect/publish logs are DEBUG,
-    # which Pipecat Cloud doesn't show by default.
-    @transport.event_handler("on_connected")
-    async def on_connected(transport):
-        p = transport._params
-        logger.info(
-            f"MoQ: connected to relay {p.relay_url}; publishing "
-            f"{p.namespace}/{p.participant_id}, waiting for {p.namespace}/{p.peer_id} "
-            f"(up to {p.connection_timeout:.0f}s)"
-        )
+    if isinstance(transport, MOQTransport):
+        # INFO-level breadcrumbs: the transport's own connect/publish logs are DEBUG,
+        # which Pipecat Cloud doesn't show by default.
+        @transport.event_handler("on_connected")
+        async def on_connected(transport):
+            p = transport._params
+            logger.info(
+                f"MoQ: connected to relay {p.relay_url}; publishing "
+                f"{p.namespace}/{p.participant_id}, waiting for {p.namespace}/{p.peer_id} "
+                f"(up to {p.connection_timeout:.0f}s)"
+            )
 
-    @transport.event_handler("on_track_subscribed")
-    async def on_track_subscribed(transport, track):
-        logger.info(f"MoQ: subscribed to peer track {track!r}")
+        @transport.event_handler("on_track_subscribed")
+        async def on_track_subscribed(transport, track):
+            logger.info(f"MoQ: subscribed to peer track {track!r}")
 
-    @transport.event_handler("on_disconnected")
-    async def on_disconnected(transport):
-        logger.info("Disconnected from MoQ relay")
-        await worker.cancel()
+        @transport.event_handler("on_disconnected")
+        async def on_disconnected(transport):
+            logger.info("Disconnected from MoQ relay")
+            await worker.cancel()
 
-    @transport.event_handler("on_error")
-    async def on_error(transport, message, exception):
-        logger.error(f"MoQ transport error: {message} ({exception!r})")
+        @transport.event_handler("on_error")
+        async def on_error(transport, message, exception):
+            logger.error(f"MoQ transport error: {message} ({exception!r})")
 
     runner = WorkerRunner(handle_sigint=getattr(runner_args, "handle_sigint", False))
 
@@ -232,7 +246,8 @@ async def run_bot(transport: MOQTransport, runner_args: RunnerArguments):
     try:
         await runner.run()
     finally:
-        await transport.disconnect()
+        if isinstance(transport, MOQTransport):
+            await transport.disconnect()
 
 
 def _moq_transport_from_body(body: dict) -> MOQTransport:
@@ -260,19 +275,13 @@ async def bot(runner_args: RunnerArguments):
 
     body = getattr(runner_args, "body", None) or {}
 
-    if isinstance(runner_args, MOQRunnerArguments):
-        # Dev runner: `uv run bot.py --moq-connect <relay>` (or `-t moq` serve mode).
-        # create_transport is typed BaseTransport; with only a "moq" entry in
-        # transport_params it can only ever hand back an MOQTransport.
-        transport = cast(MOQTransport, await create_transport(runner_args, transport_params))
-    elif isinstance(body.get("moq"), dict):
+    if isinstance(body.get("moq"), dict):
         # Pipecat Cloud session: rendezvous info arrives in body.moq.
         transport = _moq_transport_from_body(body)
     else:
-        logger.error(
-            f"Unsupported runner arguments type: {type(runner_args)} (body keys: {list(body)})"
-        )
-        return
+        # Dev runner: `uv run bot.py --moq-connect <relay>` (or `-t moq` serve mode),
+        # or an eval harness connected on /ws (builds from the "eval" params entry).
+        transport = await create_transport(runner_args, transport_params)
 
     await run_bot(transport, runner_args)
 
