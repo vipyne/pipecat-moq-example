@@ -221,8 +221,10 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         @transport.event_handler("on_connected")
         async def on_connected(transport):
             p = transport._params
+            # relay_url unset = serve mode (bot hosts its own QUIC socket).
+            via = f"connected to relay {p.relay_url}" if p.relay_url else "serving directly (no relay)"
             logger.info(
-                f"MoQ: connected to relay {p.relay_url}; publishing "
+                f"MoQ: {via}; publishing "
                 f"{p.namespace}/{p.participant_id}, waiting for {p.namespace}/{p.peer_id} "
                 f"(up to {p.connection_timeout:.0f}s)"
             )

@@ -21,8 +21,9 @@ export default defineConfig({
   server: {
     allowedHosts: true,
     proxy: {
-      // `npm run dev` against a locally running proxy.py
-      "/start": { target: "http://127.0.0.1:7861", changeOrigin: true },
+      // `npm run dev` against a locally running proxy.py (default), or a local
+      // dev-runner bot: START_TARGET=http://127.0.0.1:7860 npm run dev
+      "/start": { target: process.env.START_TARGET || "http://127.0.0.1:7861", changeOrigin: true },
     },
   },
 });
