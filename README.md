@@ -159,6 +159,7 @@ Tests: `uv run pytest` (Pipecat Cloud is mocked).
 | `MOQ_RELAY_URL` | Fallback only — `body.moq.relayUrl` from the proxy takes precedence when present |
 | `MOQ_CONNECTION_TIMEOUT` | Seconds to wait for the browser's broadcast at the relay (default 60) |
 | `MOQ_SUBSCRIBER_TIMEOUT` | Seconds to wait for a subscriber on the bot's audio before speaking (default 15) |
+| `MOQ_AUDIO_MAX_BUFFER_MS` | How far ahead of real time TTS is published (default 2000). Published audio can't be retracted, so a barge-in plays up to this much stale audio ([pipecat#5716](https://github.com/pipecat-ai/pipecat/issues/5716)) |
 | `PIPECAT_LOG_LEVEL` | `DEBUG` shows the transport's connect/publish lines |
 
 **Client** (`client/env.example`):

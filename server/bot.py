@@ -117,6 +117,10 @@ def _moq_params() -> MOQParams:
         # How long to wait for the browser's broadcast to show up at the relay
         # before giving up. Generous, to cover Pipecat Cloud cold starts.
         connection_timeout=_env_float("MOQ_CONNECTION_TIMEOUT", 60.0),
+        # Cap how far ahead of real time TTS is published. Published audio
+        # can't be retracted, so a barge-in plays up to this much stale audio
+        # before the bot goes quiet.
+        audio_out_max_buffer_ms=int(_env_float("MOQ_AUDIO_MAX_BUFFER_MS", 2000)),
     )
 
 
