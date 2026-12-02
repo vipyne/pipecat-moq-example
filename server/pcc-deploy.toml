@@ -1,6 +1,8 @@
 agent_name = "pipecat-moq-example"
 secret_set = "pipecat-moq-example-secrets"
 agent_profile = "agent-1x"
+# Eval harness connects over WebSocket with a one-time token from /start.
+websocket_auth = "token"
 
 [scaling]
 	min_agents = 1

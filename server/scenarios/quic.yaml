@@ -1,0 +1,16 @@
+name: quic
+
+scenarios:
+  - name: tool_call
+    turns:
+      # Bot introduces itself on client-ready; wait for it before speaking.
+      - expect:
+          - event: response
+
+      - user: "Tell me about QUIC. How is it different from other transport protocols?"
+        expect:
+          - event: function_call
+            calls:
+              - name: talk_about_QUIC
+          - event: response
+            eval: "the reply explains QUIC as a transport protocol, touching on at least one of: UDP, TCP, streams, encryption, or latency"
