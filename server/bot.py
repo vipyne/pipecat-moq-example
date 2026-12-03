@@ -32,7 +32,6 @@ the bot reads that block and dials the relay itself.
 
 import asyncio
 import os
-import random
 
 from dotenv import load_dotenv
 from loguru import logger
@@ -52,11 +51,12 @@ from pipecat.runner.utils import create_transport
 # from pipecat.services.anthropic.llm import AnthropicLLMService
 from pipecat.services.cartesia.tts import CartesiaTTSService
 from pipecat.services.deepgram.stt import DeepgramSTTService
-from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.transports.base_transport import BaseTransport
 from pipecat.transports.moq.transport import MOQParams, MOQTransport
 from pipecat.workers.runner import WorkerRunner
+
+from tools import TOOLS
 
 load_dotenv(override=True)
 
@@ -136,27 +136,6 @@ transport_params = {
 }
 
 
-# Hardcoded tool answer; LLM voices it in its own words.
-QUIC_ANSWER = (
-    "QUIC is a transport protocol built on UDP that gives you multiplexed streams, "
-    "TLS 1.3 encryption by default, faster connection setup than TCP, and connection "
-    "migration across networks. Streams don't suffer head-of-line blocking from each "
-    "other the way TCP connections do. HTTP/3 runs on QUIC, and Media over QUIC (MoQ) "
-    "uses it to deliver low-latency real-time media."
-)
-
-
-async def talk_about_QUIC(params: FunctionCallParams):
-    """Explain QUIC and transport protocols.
-
-    Call this whenever the user asks about transport protocols, QUIC, TCP versus UDP,
-    or how their audio is being delivered.
-    """
-    # Artificial tool latency, 50-500 ms, so eval compare runs show varying TTFB.
-    await asyncio.sleep(random.uniform(0.05, 0.5))
-    await params.result_callback({"answer": QUIC_ANSWER})
-
-
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     """Main bot logic."""
     logger.info(f"Starting bot with {type(transport).__name__}")
@@ -177,7 +156,10 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         "be spoken. You have a sassy streak: answer with playful, teasing wit and the "
         "occasional dry comeback, and when the user sounds frustrated, acknowledge it "
         "with cheeky sympathy rather than a flat apology. Stay genuinely helpful and "
-        "keep replies brief but never, ever not serve a bit of your trademark sass."
+        "keep replies brief but never, ever not serve a bit of your trademark sass. "
+        "You have tools: for questions about transport protocols, QUIC, or "
+        "post-quantum encryption, call the matching tool and answer from its result "
+        "rather than from memory."
     )
 
     llm = OpenAILLMService(
@@ -194,7 +176,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     #     ),
     # )
 
-    context = LLMContext(tools=[talk_about_QUIC])
+    context = LLMContext(tools=TOOLS)
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
         context,
         user_params=LLMUserAggregatorParams(
