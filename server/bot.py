@@ -19,6 +19,12 @@ Run locally with the Pipecat dev runner (serves the prebuilt UI at http://localh
 
     uv run bot.py --moq-connect https://cdn.moq.dev/anon
 
+Run evals: start the dev runner plain, then ``pipecat eval run scenarios/basic.yaml``
+connects to ``ws://localhost:7860/ws`` and builds the eval transport from the
+``"eval"`` entry in ``transport_params``::
+
+    uv run bot.py
+
 On Pipecat Cloud the platform's ``/start`` endpoint doesn't know MoQ, so a session is
 started with ``body.moq = {namespace, relayUrl, clientId, botId}`` (see ``client/proxy.py``);
 the bot reads that block and dials the relay itself.
@@ -26,20 +32,20 @@ the bot reads that block and dials the relay itself.
 
 import asyncio
 import os
-from typing import cast
 
 from dotenv import load_dotenv
 from loguru import logger
 from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.evals.transport import EvalTransportParams
 from pipecat.frames.frames import LLMRunFrame
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
     LLMUserAggregatorParams,
 )
-from pipecat.runner.types import MOQRunnerArguments, RunnerArguments
+from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
 
 # from pipecat.services.anthropic.llm import AnthropicLLMService
@@ -49,6 +55,8 @@ from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.transports.base_transport import BaseTransport
 from pipecat.transports.moq.transport import MOQParams, MOQTransport
 from pipecat.workers.runner import WorkerRunner
+
+from tools import TOOLS
 
 load_dotenv(override=True)
 
@@ -111,16 +119,24 @@ def _moq_params() -> MOQParams:
         # How long to wait for the browser's broadcast to show up at the relay
         # before giving up. Generous, to cover Pipecat Cloud cold starts.
         connection_timeout=_env_float("MOQ_CONNECTION_TIMEOUT", 60.0),
+        # Cap how far ahead of real time TTS is published. Published audio
+        # can't be retracted, so a barge-in plays up to this much stale audio
+        # before the bot goes quiet.
+        audio_out_max_buffer_ms=int(_env_float("MOQ_AUDIO_MAX_BUFFER_MS", 2000)),
     )
 
 
 # Transport-specific parameters, consumed by pipecat.runner.utils.create_transport
 transport_params = {
     "moq": _moq_params,
+    "eval": lambda: EvalTransportParams(
+        audio_in_enabled=True,
+        audio_out_enabled=True,
+    ),
 }
 
 
-async def run_bot(transport: MOQTransport, runner_args: RunnerArguments):
+async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     """Main bot logic."""
     logger.info(f"Starting bot with {type(transport).__name__}")
 
@@ -134,7 +150,17 @@ async def run_bot(transport: MOQTransport, runner_args: RunnerArguments):
     )
 
     # LLM service — OpenAI (active) or Anthropic (commented out).
-    system_instruction = "You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can't be spoken. Respond to what the user said in a creative, helpful, and brief way."
+    system_instruction = (
+        "You are a helpful assistant in a voice conversation. Your responses will be "
+        "spoken aloud, so avoid emojis, bullet points, or other formatting that can't "
+        "be spoken. You have a sassy streak: answer with playful, teasing wit and the "
+        "occasional dry comeback, and when the user sounds frustrated, acknowledge it "
+        "with cheeky sympathy rather than a flat apology. Stay genuinely helpful and "
+        "keep replies brief but never, ever not serve a bit of your trademark sass. "
+        "You have tools: for questions about transport protocols, QUIC, or "
+        "post-quantum encryption, call the matching tool and answer from its result "
+        "rather than from memory."
+    )
 
     llm = OpenAILLMService(
         api_key=os.getenv("OPENAI_API_KEY"),
@@ -150,7 +176,7 @@ async def run_bot(transport: MOQTransport, runner_args: RunnerArguments):
     #     ),
     # )
 
-    context = LLMContext()
+    context = LLMContext(tools=TOOLS)
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
         context,
         user_params=LLMUserAggregatorParams(
@@ -178,6 +204,7 @@ async def run_bot(transport: MOQTransport, runner_args: RunnerArguments):
             enable_usage_metrics=True,
         ),
         idle_timeout_secs=getattr(runner_args, "pipeline_idle_timeout_secs", None),
+        processor_unusable_policy=ProcessorUnusablePolicy.END,
     )
 
     @worker.rtvi.event_handler("on_client_ready")
@@ -193,38 +220,43 @@ async def run_bot(transport: MOQTransport, runner_args: RunnerArguments):
         )
         await worker.queue_frames([LLMRunFrame()])
 
+    # MoQ emits these with no client argument; the eval transport passes its
+    # websocket. `*_` absorbs both shapes.
     @transport.event_handler("on_client_connected")
-    async def on_client_connected(transport):
+    async def on_client_connected(transport, *_):
         logger.info("Client connected")
 
     @transport.event_handler("on_client_disconnected")
-    async def on_client_disconnected(transport):
+    async def on_client_disconnected(transport, *_):
         logger.info("Client disconnected")
         await worker.cancel()
 
-    # INFO-level breadcrumbs: the transport's own connect/publish logs are DEBUG,
-    # which Pipecat Cloud doesn't show by default.
-    @transport.event_handler("on_connected")
-    async def on_connected(transport):
-        p = transport._params
-        logger.info(
-            f"MoQ: connected to relay {p.relay_url}; publishing "
-            f"{p.namespace}/{p.participant_id}, waiting for {p.namespace}/{p.peer_id} "
-            f"(up to {p.connection_timeout:.0f}s)"
-        )
+    if isinstance(transport, MOQTransport):
+        # INFO-level breadcrumbs: the transport's own connect/publish logs are DEBUG,
+        # which Pipecat Cloud doesn't show by default.
+        @transport.event_handler("on_connected")
+        async def on_connected(transport):
+            p = transport._params
+            # relay_url unset = serve mode (bot hosts its own QUIC socket).
+            via = f"connected to relay {p.relay_url}" if p.relay_url else "serving directly (no relay)"
+            logger.info(
+                f"MoQ: {via}; publishing "
+                f"{p.namespace}/{p.participant_id}, waiting for {p.namespace}/{p.peer_id} "
+                f"(up to {p.connection_timeout:.0f}s)"
+            )
 
-    @transport.event_handler("on_track_subscribed")
-    async def on_track_subscribed(transport, track):
-        logger.info(f"MoQ: subscribed to peer track {track!r}")
+        @transport.event_handler("on_track_subscribed")
+        async def on_track_subscribed(transport, track):
+            logger.info(f"MoQ: subscribed to peer track {track!r}")
 
-    @transport.event_handler("on_disconnected")
-    async def on_disconnected(transport):
-        logger.info("Disconnected from MoQ relay")
-        await worker.cancel()
+        @transport.event_handler("on_disconnected")
+        async def on_disconnected(transport):
+            logger.info("Disconnected from MoQ relay")
+            await worker.cancel()
 
-    @transport.event_handler("on_error")
-    async def on_error(transport, message, exception):
-        logger.error(f"MoQ transport error: {message} ({exception!r})")
+        @transport.event_handler("on_error")
+        async def on_error(transport, message, exception):
+            logger.error(f"MoQ transport error: {message} ({exception!r})")
 
     runner = WorkerRunner(handle_sigint=getattr(runner_args, "handle_sigint", False))
 
@@ -232,7 +264,8 @@ async def run_bot(transport: MOQTransport, runner_args: RunnerArguments):
     try:
         await runner.run()
     finally:
-        await transport.disconnect()
+        if isinstance(transport, MOQTransport):
+            await transport.disconnect()
 
 
 def _moq_transport_from_body(body: dict) -> MOQTransport:
@@ -260,19 +293,13 @@ async def bot(runner_args: RunnerArguments):
 
     body = getattr(runner_args, "body", None) or {}
 
-    if isinstance(runner_args, MOQRunnerArguments):
-        # Dev runner: `uv run bot.py --moq-connect <relay>` (or `-t moq` serve mode).
-        # create_transport is typed BaseTransport; with only a "moq" entry in
-        # transport_params it can only ever hand back an MOQTransport.
-        transport = cast(MOQTransport, await create_transport(runner_args, transport_params))
-    elif isinstance(body.get("moq"), dict):
+    if isinstance(body.get("moq"), dict):
         # Pipecat Cloud session: rendezvous info arrives in body.moq.
         transport = _moq_transport_from_body(body)
     else:
-        logger.error(
-            f"Unsupported runner arguments type: {type(runner_args)} (body keys: {list(body)})"
-        )
-        return
+        # Dev runner: `uv run bot.py --moq-connect <relay>` (or `-t moq` serve mode),
+        # or an eval harness connected on /ws (builds from the "eval" params entry).
+        transport = await create_transport(runner_args, transport_params)
 
     await run_bot(transport, runner_args)
 

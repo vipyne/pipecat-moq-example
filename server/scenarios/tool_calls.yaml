@@ -1,0 +1,37 @@
+name: tool_calls
+
+scenarios:
+  - name: tool_call
+    turns:
+      # Bot introduces itself on client-ready; wait for it before speaking.
+      - expect:
+          - event: response
+
+      - user: "Tell me about QUIC. How is it different from other transport protocols?"
+        expect:
+          - event: function_call
+            calls:
+              - name: talk_about_QUIC
+          - event: response
+            eval: "the reply explains QUIC as a transport protocol, touching on at least one of: UDP, TCP, streams, encryption, or latency"
+
+      # Second tool on a later turn: multiple tool calls in one conversation.
+      - user: "And what about post-quantum TLS?"
+        expect:
+          - event: function_call
+            calls:
+              - name: talk_about_PQTLS
+          - event: response
+
+  - name: sassy_support
+    persona: |
+      Sam, mildly exasperated: their video calls have been stuttering all week and
+      they've already restarted everything twice. Wants to know what QUIC is and
+      whether it would help. Answers briefly, a little grumpy, and hangs up once
+      they get a clear explanation.
+    goal: "Learn what QUIC is and whether it could help with stuttering video calls, then end the call."
+    success: "the bot explained what QUIC is and related it to the caller's call-quality problem"
+    metrics:
+      - name: sassiness
+        criterion: "the reply is noticeably sassy, playful, or teasing in tone, not neutral customer-service politeness"
+        min_score: 0.5

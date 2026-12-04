@@ -68,6 +68,29 @@ uv run bot.py -t moq
 
 Tests: `uv run pytest`.
 
+## Run evals
+
+The bot also speaks Pipecat's [eval transport](https://docs.pipecat.ai/pipecat/evals/overview): the
+`"eval"` entry in `transport_params` lets `pipecat eval run` drive scripted scenarios against it over a
+local WebSocket instead of a MoQ relay. Same pipeline, same services; only the transport changes.
+
+```bash
+cd server
+uv run bot.py
+```
+
+In another terminal (the harness connects to `ws://localhost:7860/ws`):
+
+```bash
+cd server
+uv run pipecat eval run scenarios/basic.yaml -v
+```
+
+Scenarios run in text mode by default — TTS is skipped, so a run costs nothing in audio services. The
+bundled scenario asserts with judge-free `text_matches`; semantic `eval:` criteria need a judge LLM
+(local [Ollama](https://ollama.com) with `gemma4:12b` by default). See `server/scenarios/` and the
+[scenario docs](https://docs.pipecat.ai/pipecat/evals/scripted-scenarios).
+
 ## Deploy the server to Pipecat Cloud
 
 ```bash
@@ -136,6 +159,7 @@ Tests: `uv run pytest` (Pipecat Cloud is mocked).
 | `MOQ_RELAY_URL` | Fallback only — `body.moq.relayUrl` from the proxy takes precedence when present |
 | `MOQ_CONNECTION_TIMEOUT` | Seconds to wait for the browser's broadcast at the relay (default 60) |
 | `MOQ_SUBSCRIBER_TIMEOUT` | Seconds to wait for a subscriber on the bot's audio before speaking (default 15) |
+| `MOQ_AUDIO_MAX_BUFFER_MS` | How far ahead of real time TTS is published (default 2000). Published audio can't be retracted, so a barge-in plays up to this much stale audio ([pipecat#5716](https://github.com/pipecat-ai/pipecat/issues/5716)) |
 | `PIPECAT_LOG_LEVEL` | `DEBUG` shows the transport's connect/publish lines |
 
 **Client** (`client/env.example`):
@@ -159,6 +183,7 @@ pipecat-moq-example/
 │   ├── env.example         # API keys + MOQ_RELAY_URL
 │   ├── Dockerfile          # Pipecat Cloud image (dailyco/pipecat-base)
 │   ├── pcc-deploy.toml     # Pipecat Cloud deployment config
+│   ├── scenarios/          # pipecat eval scenarios (run against `-t eval`)
 │   └── tests/              # Subscriber-gate tests
 ├── client/                 # /start proxy + web UI (runs anywhere: docker compose)
 │   ├── proxy.py            # Translates the UI's /start into a Pipecat Cloud session with body.moq
